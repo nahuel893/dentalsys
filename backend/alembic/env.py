@@ -5,7 +5,7 @@ from alembic import context
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
-from app.models.base import Base
+from app.models import Base  # noqa: F401 — imports all models for autogenerate
 
 config = context.config
 

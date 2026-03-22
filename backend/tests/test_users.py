@@ -1,140 +1,117 @@
 """Tests for user CRUD endpoints: create, list, update, soft delete."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from app.core.security import hash_password
-from app.models.user import RoleEnum, User
-
 
 class TestCreateUser:
-    async def test_admin_creates_user(self, client, admin_headers, test_clinic_id):
-        """Admin creates user -> 201 + user data (no password in response)."""
-        response = await client.post(
+    async def test_admin_creates_user(self, client, admin_headers, test_branch):
+        resp = await client.post(
             "/api/v1/users/",
-            headers=admin_headers,
             json={
-                "email": "newuser@test.com",
-                "password": "newuser123456",
+                "email": "new@test.com",
+                "password": "newpass123",
                 "full_name": "New User",
-                "role": "dentist",
-                "clinic_id": str(test_clinic_id),
+                "branch_accesses": [
+                    {"branch_id": str(test_branch.id), "role": "receptionist"}
+                ],
             },
-        )
-        assert response.status_code == 201
-        body = response.json()
-        assert body["email"] == "newuser@test.com"
-        assert body["full_name"] == "New User"
-        assert body["role"] == "dentist"
-        assert "password" not in body
-        assert "hashed_password" not in body
-
-    async def test_duplicate_email_same_clinic(
-        self, client, admin_headers, admin_user, test_clinic_id
-    ):
-        """Same email + clinic -> 409."""
-        response = await client.post(
-            "/api/v1/users/",
             headers=admin_headers,
-            json={
-                "email": admin_user.email,
-                "password": "somepassword123",
-                "full_name": "Duplicate User",
-                "role": "dentist",
-                "clinic_id": str(test_clinic_id),
-            },
         )
-        assert response.status_code == 409
+        assert resp.status_code == 201
+        body = resp.json()
+        assert body["email"] == "new@test.com"
+        assert "hashed_password" not in body
+        assert len(body["branch_accesses"]) == 1
 
-    async def test_non_admin_cannot_create(
-        self, client, dentist_headers, test_clinic_id
+    async def test_duplicate_email(
+        self, client, admin_headers, admin_user, test_branch
     ):
-        """Dentist tries to create user -> 403."""
-        response = await client.post(
+        resp = await client.post(
             "/api/v1/users/",
-            headers=dentist_headers,
             json={
-                "email": "forbidden@test.com",
-                "password": "forbidden123456",
-                "full_name": "Forbidden User",
-                "role": "receptionist",
-                "clinic_id": str(test_clinic_id),
+                "email": "admin@test.com",
+                "password": "pass",
+                "full_name": "Dup",
+                "branch_accesses": [
+                    {"branch_id": str(test_branch.id), "role": "dentist"}
+                ],
             },
+            headers=admin_headers,
         )
-        assert response.status_code == 403
+        assert resp.status_code == 409
+
+    async def test_non_admin_denied(self, client, dentist_headers, test_branch):
+        resp = await client.post(
+            "/api/v1/users/",
+            json={
+                "email": "x@test.com",
+                "password": "pass",
+                "full_name": "X",
+                "branch_accesses": [
+                    {"branch_id": str(test_branch.id), "role": "dentist"}
+                ],
+            },
+            headers=dentist_headers,
+        )
+        assert resp.status_code == 403
 
 
 class TestListUsers:
-    async def test_list_excludes_soft_deleted(
-        self, client, admin_headers, db_session, test_clinic_id
+    async def test_list_excludes_deleted(
+        self,
+        client,
+        admin_headers,
+        db_session,
+        test_tenant,
+        test_branch,
+        user_with_access,
     ):
-        """3 active + 1 deleted -> returns only non-deleted users."""
-        # admin_user already exists from admin_headers fixture.
-        # Create 2 more active users + 1 soft-deleted.
-        for i in range(2):
-            hashed = await hash_password(f"user{i}123456")
-            user = User(
-                email=f"listuser{i}@test.com",
-                hashed_password=hashed,
-                full_name=f"List User {i}",
-                role=RoleEnum.DENTIST,
-                clinic_id=test_clinic_id,
-                is_active=True,
-            )
-            db_session.add(user)
-
-        deleted_hashed = await hash_password("deleted123456")
-        deleted_user = User(
-            email="listdeleted@test.com",
-            hashed_password=deleted_hashed,
-            full_name="Deleted List User",
-            role=RoleEnum.DENTIST,
-            clinic_id=test_clinic_id,
-            is_active=True,
-            deleted_at=datetime.now(UTC),
+        deleted = await user_with_access(
+            test_tenant.id,
+            test_branch.id,
+            email="deleted@test.com",
         )
-        db_session.add(deleted_user)
+        deleted.deleted_at = datetime.now(UTC)
         await db_session.flush()
-
-        response = await client.get("/api/v1/users/", headers=admin_headers)
-        assert response.status_code == 200
-        body = response.json()
-        # admin_user (from fixture) + 2 active = 3; deleted excluded
-        assert body["meta"]["total"] == 3
-        emails = [u["email"] for u in body["data"]]
-        assert "listdeleted@test.com" not in emails
+        resp = await client.get("/api/v1/users/", headers=admin_headers)
+        assert resp.status_code == 200
+        emails = [u["email"] for u in resp.json()["data"]]
+        assert "deleted@test.com" not in emails
 
 
 class TestUpdateUser:
-    async def test_update_role(self, client, admin_headers, dentist_user):
-        """Update dentist to receptionist -> 200 + updated role."""
-        response = await client.patch(
+    async def test_update_name(self, client, admin_headers, dentist_user):
+        resp = await client.patch(
             f"/api/v1/users/{dentist_user.id}",
+            json={"full_name": "Updated Name"},
             headers=admin_headers,
-            json={"role": "receptionist"},
         )
-        assert response.status_code == 200
-        assert response.json()["role"] == "receptionist"
+        assert resp.status_code == 200
+        assert resp.json()["full_name"] == "Updated Name"
 
 
 class TestDeleteUser:
-    async def test_soft_delete(self, client, admin_headers, dentist_user, test_clinic_id):
-        """Delete user -> deleted_at set, can't login anymore."""
-        # Soft delete
-        delete_resp = await client.delete(
+    async def test_soft_delete(self, client, admin_headers, dentist_user, test_tenant):
+        resp = await client.delete(
             f"/api/v1/users/{dentist_user.id}",
             headers=admin_headers,
         )
-        assert delete_resp.status_code == 200
-
-        # Try to login as deleted user
-        login_resp = await client.post(
+        assert resp.status_code == 200
+        # Verify can't login anymore
+        login = await client.post(
             "/api/v1/auth/login",
             json={
-                "email": dentist_user.email,
+                "email": "dentist@test.com",
                 "password": "dentist123456",
-                "clinic_id": str(test_clinic_id),
+                "tenant_id": str(test_tenant.id),
             },
         )
-        assert login_resp.status_code == 401
+        assert login.status_code == 401
+
+    async def test_cannot_delete_self(self, client, admin_headers, admin_user):
+        resp = await client.delete(
+            f"/api/v1/users/{admin_user.id}",
+            headers=admin_headers,
+        )
+        assert resp.status_code == 400

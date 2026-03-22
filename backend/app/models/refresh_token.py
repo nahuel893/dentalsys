@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import uuid
 from datetime import datetime
 
@@ -13,7 +15,8 @@ class RefreshToken(Base):
 
     Does NOT use BaseModel (no soft delete needed). Tokens are revoked
     via revoked_at timestamp. Tokens in the same refresh chain share
-    a family_id for replay detection.
+    a family_id for replay detection. Includes tenant_id and branch_id
+    for scoped token management.
     """
 
     __tablename__ = "refresh_tokens"
@@ -36,6 +39,14 @@ class RefreshToken(Base):
         nullable=False,
         index=True,
     )
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+    )
+    branch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+    )
     family_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         nullable=False,
@@ -57,7 +68,7 @@ class RefreshToken(Base):
     )
 
     # Relationships
-    user: Mapped["User"] = relationship(  # noqa: F821
+    user: Mapped[User] = relationship(  # noqa: F821
         "User",
         back_populates="refresh_tokens",
         lazy="raise",

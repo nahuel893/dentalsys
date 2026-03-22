@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import uuid
 from datetime import datetime
 
@@ -13,6 +15,7 @@ class AuditLog(Base):
 
     Does NOT use BaseModel — audit logs have no updated_at or deleted_at.
     Records are append-only and must never be modified or deleted.
+    Includes tenant_id and branch_id for scoped audit queries.
     """
 
     __tablename__ = "audit_logs"
@@ -26,6 +29,16 @@ class AuditLog(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         nullable=True,
+    )
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+    )
+    branch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
     )
     action: Mapped[str] = mapped_column(
         String(50),

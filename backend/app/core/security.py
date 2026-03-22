@@ -54,16 +54,20 @@ async def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def create_access_token(
     sub: str,
+    tenant_id: str | None,
+    branch_id: str | None,
     role: str,
-    clinic_id: str,
     expires_delta: timedelta | None = None,
 ) -> str:
     """Create a JWT access token with HS256 algorithm.
 
+    Uses short claim names (``tid``, ``bid``) to keep token size small.
+
     Args:
         sub: The subject (user ID) for the token.
-        role: The user's role.
-        clinic_id: The clinic ID the user belongs to.
+        tenant_id: The tenant ID (None for superadmin).
+        branch_id: The branch ID (None for superadmin or no branch selected).
+        role: The user's role for the current branch/context.
         expires_delta: Optional custom expiration delta. Defaults to
             ACCESS_TOKEN_EXPIRE_MINUTES from settings.
 
@@ -76,10 +80,11 @@ def create_access_token(
     if expires_delta is None:
         expires_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
 
-    payload: dict[str, str | float] = {
+    payload: dict[str, str | float | None] = {
         "sub": sub,
+        "tid": tenant_id,
+        "bid": branch_id,
         "role": role,
-        "clinic_id": clinic_id,
         "exp": now + expires_delta,
         "iat": now,
         "jti": str(uuid.uuid4()),

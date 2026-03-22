@@ -1,13 +1,13 @@
-"""Authentication service: login, token refresh with rotation + replay detection, logout."""
+"""Authentication service: login, token refresh with rotation + replay detection, logout, branch switching."""
 
 from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.core.security import (
@@ -16,43 +16,50 @@ from app.core.security import (
     hash_token,
     verify_password,
 )
-from app.models.user import User
+from app.repositories.branch_repository import BranchRepository
 from app.repositories.token_repository import TokenRepository
+from app.repositories.user_branch_access_repository import UserBranchAccessRepository
 from app.repositories.user_repository import UserRepository
-from app.schemas.auth import TokenResponse
 from app.services.audit_service import AuditService
 
 
 class AuthService:
-    """Authentication service: login, token refresh with rotation + replay detection, logout."""
+    """Authentication business logic.
 
-    @staticmethod
-    async def login(
-        session: AsyncSession, email: str, password: str, clinic_id: uuid.UUID
-    ) -> TokenResponse:
-        """Authenticate user and issue token pair.
+    Instance-based service that receives a session on construction.
+    Handles login, token refresh (with replay detection), branch
+    switching, and logout.
+    """
 
-        1. Find user by email + clinic_id (must be active, not soft-deleted)
-        2. Verify password with bcrypt (async)
-        3. Create access token (JWT)
-        4. Create refresh token (random), hash it, store in DB with new family_id
-        5. Log LOGIN action to audit
-        6. Commit transaction
-        7. Return TokenResponse
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def login(self, email: str, password: str, tenant_id: UUID | None) -> dict:
+        """Authenticate user and return tokens.
+
+        Flow:
+            1. Look up user by email + tenant_id
+            2. Verify password (bcrypt, async)
+            3. Check user is active and not soft-deleted
+            4. Determine branch access (superadmin skips this)
+            5. Create access + refresh tokens
+            6. Audit log
+            7. Commit and return token dict
 
         Args:
-            session: The async database session.
-            email: User's email address.
-            password: Plain-text password to verify.
-            clinic_id: The clinic the user belongs to.
+            email: User email.
+            password: Plain text password.
+            tenant_id: Tenant UUID (None for superadmin login).
 
         Returns:
-            TokenResponse with access_token and refresh_token.
+            Dict with access_token, refresh_token, token_type.
 
         Raises:
-            HTTPException: 401 if credentials are invalid or user is inactive.
+            HTTPException: 401 for invalid credentials or inactive account.
+            HTTPException: 403 for user with no branch access configured.
         """
-        user = await UserRepository.get_by_email(session, email, clinic_id)
+        user_repo = UserRepository(self.session, tenant_id)
+        user = await user_repo.get_by_email(email)
 
         if user is None:
             raise HTTPException(
@@ -60,26 +67,64 @@ class AuthService:
                 detail="Invalid credentials.",
             )
 
-        if not user.is_active:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User account is inactive.",
-            )
-
         if not await verify_password(password, user.hashed_password):
+            # Log failed attempt before raising
+            await AuditService.log_action(
+                session=self.session,
+                user_id=user.id,
+                action="LOGIN_FAIL",
+                table_name="users",
+                record_id=user.id,
+                tenant_id=tenant_id,
+                branch_id=None,
+            )
+            await self.session.commit()
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid credentials.",
             )
 
-        # Create access token
+        if not user.is_active or user.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account is inactive.",
+            )
+
+        # Determine branch access
+        if user.tenant_id is None:
+            # Superadmin path — no branch scoping
+            branch_id = None
+            role = "superadmin"
+        else:
+            access_repo = UserBranchAccessRepository(self.session)
+            accesses = await access_repo.list_by_user(user.id)
+
+            if not accesses:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="User has no branch access configured.",
+                )
+
+            # Pick default branch (user's default_branch_id, or first access)
+            default_access = None
+            for acc in accesses:
+                if user.default_branch_id and acc.branch_id == user.default_branch_id:
+                    default_access = acc
+                    break
+            if default_access is None:
+                default_access = accesses[0]
+
+            branch_id = default_access.branch_id
+            role = default_access.role
+
+        # Create tokens
         access_token = create_access_token(
             sub=str(user.id),
-            role=user.role.value,
-            clinic_id=str(user.clinic_id),
+            tenant_id=str(user.tenant_id) if user.tenant_id else None,
+            branch_id=str(branch_id) if branch_id else None,
+            role=role,
         )
 
-        # Create refresh token and store hash in DB
         settings = get_settings()
         raw_refresh = create_refresh_token()
         token_hash = hash_token(raw_refresh)
@@ -87,69 +132,81 @@ class AuthService:
         expires_at = datetime.now(UTC) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
         await TokenRepository.create(
-            session=session,
+            session=self.session,
             token_hash=token_hash,
             user_id=user.id,
             family_id=family_id,
             expires_at=expires_at,
+            tenant_id=user.tenant_id,
+            branch_id=branch_id,
         )
 
         # Audit log
         await AuditService.log_action(
-            session=session,
+            session=self.session,
             user_id=user.id,
-            action="LOGIN",
+            action="LOGIN_SUCCESS",
             table_name="users",
             record_id=user.id,
+            tenant_id=user.tenant_id,
+            branch_id=branch_id,
         )
 
-        await session.commit()
+        await self.session.commit()
 
-        return TokenResponse(
-            access_token=access_token,
-            refresh_token=raw_refresh,
-        )
+        return {
+            "access_token": access_token,
+            "refresh_token": raw_refresh,
+            "token_type": "bearer",
+        }
 
-    @staticmethod
-    async def refresh(session: AsyncSession, raw_refresh_token: str) -> TokenResponse:
-        """Rotate refresh token with replay detection.
+    async def refresh(self, refresh_token: str) -> dict:
+        """Refresh access token with rotation and replay detection.
 
-        1. Hash the raw token
-        2. Look up by hash in DB
-        3. If not found or expired -> raise 401
-        4. If already revoked -> REPLAY DETECTED:
-           - Revoke ALL tokens in this family
-           - Raise 401
-        5. Revoke the current token
-        6. Issue new refresh token with SAME family_id
-        7. Load user to create new access token
-        8. Commit
-        9. Return TokenResponse
+        Re-queries UserBranchAccess so the new token picks up any
+        role/branch changes since the last refresh.
+
+        Flow:
+            1. Hash and find stored token
+            2. Replay detection (revoked token → revoke entire family)
+            3. Check expiration
+            4. Revoke old token
+            5. Load user and re-query branch access
+            6. Issue new access + refresh tokens (same family)
+            7. Commit
 
         Args:
-            session: The async database session.
-            raw_refresh_token: The raw (unhashed) refresh token from the client.
+            refresh_token: The raw (unhashed) refresh token from the client.
 
         Returns:
-            TokenResponse with new access_token and refresh_token.
+            Dict with access_token, refresh_token, token_type.
 
         Raises:
-            HTTPException: 401 if token is invalid, expired, or replay detected.
+            HTTPException: 401 for invalid, expired, or replayed tokens.
+            HTTPException: 403 if user lost all branch access.
         """
-        token_hash = hash_token(raw_refresh_token)
-        stored_token = await TokenRepository.get_by_hash(session, token_hash)
+        token_hash = hash_token(refresh_token)
+        stored = await TokenRepository.get_by_hash(self.session, token_hash)
 
-        if stored_token is None:
+        if stored is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid refresh token.",
             )
 
-        # Check expiration
+        # Replay detection: if already revoked, someone reused an old token
+        if stored.revoked_at is not None:
+            await TokenRepository.revoke_family(self.session, stored.family_id)
+            await self.session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token reuse detected. All sessions revoked.",
+            )
+
+        # Check expiration (handle naive datetimes safely)
         now = datetime.now(UTC)
-        token_expires = stored_token.expires_at
+        token_expires = stored.expires_at
         if token_expires.tzinfo is None:
-            # Safety: treat naive datetime as UTC
             from datetime import timezone
 
             token_expires = token_expires.replace(tzinfo=timezone.utc)
@@ -160,70 +217,137 @@ class AuthService:
                 detail="Refresh token has expired.",
             )
 
-        # Replay detection: if token is already revoked, someone reused an old token
-        if stored_token.revoked_at is not None:
-            await TokenRepository.revoke_family(session, stored_token.family_id)
-            await session.commit()
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Refresh token reuse detected. All sessions revoked.",
-            )
+        # Revoke old token
+        await TokenRepository.revoke(self.session, stored.id)
 
-        # Revoke current token
-        await TokenRepository.revoke(session, stored_token.id)
+        # Load user (bypass tenant filter for lookup by ID)
+        user_repo = UserRepository(self.session, None)
+        user = await user_repo.get_by_id(stored.user_id)
 
-        # Issue new refresh token in the same family
-        settings = get_settings()
-        new_raw_refresh = create_refresh_token()
-        new_token_hash = hash_token(new_raw_refresh)
-        new_expires_at = datetime.now(UTC) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-
-        await TokenRepository.create(
-            session=session,
-            token_hash=new_token_hash,
-            user_id=stored_token.user_id,
-            family_id=stored_token.family_id,
-            expires_at=new_expires_at,
-        )
-
-        # Load user for access token creation (lazy="raise" requires explicit load)
-        user = await UserRepository.get_by_id(session, stored_token.user_id)
-        if user is None or not user.is_active:
+        if user is None or not user.is_active or user.deleted_at is not None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User account not found or inactive.",
             )
 
+        # Re-query branch access (picks up any changes since last token)
+        if user.tenant_id is None:
+            branch_id = None
+            role = "superadmin"
+        else:
+            access_repo = UserBranchAccessRepository(self.session)
+            accesses = await access_repo.list_by_user(user.id)
+
+            if not accesses:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="User has no branch access configured.",
+                )
+
+            # Try to keep the same branch from the old token
+            old_branch_id = stored.branch_id
+            current_access = None
+            for acc in accesses:
+                if old_branch_id and acc.branch_id == old_branch_id:
+                    current_access = acc
+                    break
+            if current_access is None:
+                current_access = accesses[0]  # Fallback to first
+
+            branch_id = current_access.branch_id
+            role = current_access.role
+
+        # Issue new tokens
         access_token = create_access_token(
             sub=str(user.id),
-            role=user.role.value,
-            clinic_id=str(user.clinic_id),
+            tenant_id=str(user.tenant_id) if user.tenant_id else None,
+            branch_id=str(branch_id) if branch_id else None,
+            role=role,
         )
 
-        await session.commit()
+        settings = get_settings()
+        raw_refresh = create_refresh_token()
+        new_hash = hash_token(raw_refresh)
+        new_expires_at = datetime.now(UTC) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
-        return TokenResponse(
-            access_token=access_token,
-            refresh_token=new_raw_refresh,
+        await TokenRepository.create(
+            session=self.session,
+            token_hash=new_hash,
+            user_id=user.id,
+            family_id=stored.family_id,
+            expires_at=new_expires_at,
+            tenant_id=user.tenant_id,
+            branch_id=branch_id,
         )
 
-    @staticmethod
-    async def logout(session: AsyncSession, raw_refresh_token: str) -> None:
-        """Revoke the given refresh token. Idempotent — does not raise if not found.
+        await self.session.commit()
 
-        1. Hash the raw token
-        2. Find in DB
-        3. If found and not already revoked, revoke it
-        4. Commit
+        return {
+            "access_token": access_token,
+            "refresh_token": raw_refresh,
+            "token_type": "bearer",
+        }
+
+    async def switch_branch(
+        self, user_id: UUID, tenant_id: UUID, target_branch_id: UUID
+    ) -> dict:
+        """Switch to a different branch. Issues new access token with updated role.
+
+        Does NOT rotate the refresh token — only the access token changes.
 
         Args:
-            session: The async database session.
-            raw_refresh_token: The raw (unhashed) refresh token to revoke.
+            user_id: The authenticated user's ID.
+            tenant_id: The user's tenant ID.
+            target_branch_id: The branch to switch to.
+
+        Returns:
+            Dict with access_token and token_type.
+
+        Raises:
+            HTTPException: 403 if user has no access to the target branch
+                or the branch doesn't belong to the tenant.
         """
-        token_hash = hash_token(raw_refresh_token)
-        stored_token = await TokenRepository.get_by_hash(session, token_hash)
+        access_repo = UserBranchAccessRepository(self.session)
+        access = await access_repo.get_by_user_and_branch(user_id, target_branch_id)
 
-        if stored_token is not None and stored_token.revoked_at is None:
-            await TokenRepository.revoke(session, stored_token.id)
+        if access is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied to requested branch.",
+            )
 
-        await session.commit()
+        # Verify branch belongs to user's tenant
+        branch_repo = BranchRepository(self.session, tenant_id)
+        branch = await branch_repo.get_by_id(target_branch_id)
+
+        if branch is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied to requested branch.",
+            )
+
+        access_token = create_access_token(
+            sub=str(user_id),
+            tenant_id=str(tenant_id),
+            branch_id=str(target_branch_id),
+            role=access.role,
+        )
+
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+        }
+
+    async def logout(self, refresh_token: str) -> None:
+        """Revoke the given refresh token. Idempotent — does not raise if not found.
+
+        Args:
+            refresh_token: The raw (unhashed) refresh token to revoke.
+        """
+        token_hash = hash_token(refresh_token)
+        stored = await TokenRepository.get_by_hash(self.session, token_hash)
+
+        if stored is not None and stored.revoked_at is None:
+            await TokenRepository.revoke(self.session, stored.id)
+
+        await self.session.commit()

@@ -1,56 +1,67 @@
-import uuid
+from __future__ import annotations
+
 from datetime import datetime
+from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field
-
-from app.models.user import RoleEnum
-
-
-class UserCreate(BaseModel):
-    """Schema for creating a new user."""
-
-    email: EmailStr
-    password: str = Field(min_length=8)
-    full_name: str
-    role: RoleEnum
-    clinic_id: uuid.UUID
+from pydantic import BaseModel, EmailStr
 
 
-class UserUpdate(BaseModel):
-    """Schema for updating an existing user. All fields optional."""
-
-    email: EmailStr | None = None
-    password: str | None = None
-    full_name: str | None = None
-    role: RoleEnum | None = None
-    is_active: bool | None = None
+class BranchAccessCreate(BaseModel):
+    branch_id: UUID
+    role: str  # admin, dentist, receptionist, patient
 
 
-class UserResponse(BaseModel):
-    """Schema for user data in API responses."""
+class BranchAccessResponse(BaseModel):
+    branch_id: UUID
+    branch_name: str | None = None
+    role: str
+    is_active: bool = True
 
     model_config = {"from_attributes": True}
 
-    id: uuid.UUID
+
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str
+    full_name: str
+    branch_accesses: list[BranchAccessCreate]  # Must have at least one
+
+
+class UserUpdate(BaseModel):
+    full_name: str | None = None
+    is_active: bool | None = None
+    branch_accesses: list[BranchAccessCreate] | None = None  # If provided, replaces all
+
+
+class UserResponse(BaseModel):
+    id: UUID
     email: str
     full_name: str
-    role: RoleEnum
-    clinic_id: uuid.UUID
+    tenant_id: UUID | None = None
     is_active: bool
     created_at: datetime
-    updated_at: datetime | None
+    updated_at: datetime | None = None
+    branch_accesses: list[BranchAccessResponse] = []
+
+    model_config = {"from_attributes": True}
 
 
-class PaginationMeta(BaseModel):
-    """Pagination metadata for list responses."""
+class UserMeResponse(BaseModel):
+    """Response for GET /me — includes active branch context."""
 
-    total: int
-    page: int
-    page_size: int
+    id: UUID
+    email: str
+    full_name: str
+    tenant_id: UUID | None = None
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime | None = None
+    active_branch: BranchAccessResponse | None = None
+    branch_accesses: list[BranchAccessResponse] = []
+
+    model_config = {"from_attributes": True}
 
 
 class UserListResponse(BaseModel):
-    """Paginated list of users."""
-
     data: list[UserResponse]
-    meta: PaginationMeta
+    meta: dict  # {"total": int, "page": int, "page_size": int}

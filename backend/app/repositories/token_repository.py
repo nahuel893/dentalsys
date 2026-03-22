@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from uuid import UUID
 
@@ -8,7 +10,12 @@ from app.models.refresh_token import RefreshToken
 
 
 class TokenRepository:
-    """Repository for RefreshToken data access."""
+    """Repository for RefreshToken data access.
+
+    Keeps static methods pattern — tokens are looked up by hash,
+    not tenant-scoped. The tenant_id and branch_id are stored on each
+    token for audit/traceability but are not used for filtering.
+    """
 
     @staticmethod
     async def create(
@@ -17,13 +24,17 @@ class TokenRepository:
         user_id: UUID,
         family_id: UUID,
         expires_at: datetime,
+        tenant_id: UUID | None = None,
+        branch_id: UUID | None = None,
     ) -> RefreshToken:
-        """Store a new refresh token hash."""
+        """Store a new refresh token hash with tenant and branch context."""
         token = RefreshToken(
             token_hash=token_hash,
             user_id=user_id,
             family_id=family_id,
             expires_at=expires_at,
+            tenant_id=tenant_id,
+            branch_id=branch_id,
         )
         session.add(token)
         await session.flush()

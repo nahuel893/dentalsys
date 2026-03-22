@@ -1,85 +1,64 @@
-from datetime import UTC, datetime
+from __future__ import annotations
+
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.user import User
+from app.models.user_branch_access import UserBranchAccess
+from app.repositories.base import BaseRepository
 
 
-class UserRepository:
-    """Repository for User data access. All methods are static and receive session."""
+class UserRepository(BaseRepository):
+    """Repository for User data access, tenant-scoped.
 
-    @staticmethod
-    async def get_by_id(session: AsyncSession, user_id: UUID) -> User | None:
-        """Get user by ID, excluding soft-deleted."""
-        stmt = select(User).where(User.id == user_id, User.deleted_at.is_(None))
-        result = await session.execute(stmt)
+    Extends BaseRepository for automatic tenant filtering and soft-delete
+    exclusion. All queries are scoped to the current tenant unless the
+    caller is a superadmin (tenant_id=None).
+    """
+
+    model = User
+
+    async def get_by_email(self, email: str) -> User | None:
+        """Get user by email within the tenant scope, excluding soft-deleted."""
+        query = self._base_query().where(User.email == email)
+        result = await self.session.execute(query)
         return result.scalar_one_or_none()
 
-    @staticmethod
-    async def get_by_email(
-        session: AsyncSession, email: str, clinic_id: UUID
-    ) -> User | None:
-        """Get user by email within a clinic, excluding soft-deleted."""
-        stmt = select(User).where(
-            User.email == email,
-            User.clinic_id == clinic_id,
-            User.deleted_at.is_(None),
-        )
-        result = await session.execute(stmt)
-        return result.scalar_one_or_none()
-
-    @staticmethod
     async def list_users(
-        session: AsyncSession,
-        clinic_id: UUID,
+        self,
         skip: int = 0,
         limit: int = 20,
-        exclude_deleted: bool = True,
     ) -> tuple[list[User], int]:
-        """List users with pagination. Returns (users, total_count)."""
-        base_filter = [User.clinic_id == clinic_id]
-        if exclude_deleted:
-            base_filter.append(User.deleted_at.is_(None))
+        """List users with pagination within the tenant scope.
+
+        Returns (users, total_count).
+        """
+        base_query = self._base_query()
 
         # Count query
-        count_stmt = select(func.count(User.id)).where(*base_filter)
-        total = await session.execute(count_stmt)
+        count_stmt = select(func.count()).select_from(base_query.subquery())
+        total = await self.session.execute(count_stmt)
         total_count: int = total.scalar_one()
 
         # Data query
-        data_stmt = (
-            select(User)
-            .where(*base_filter)
-            .order_by(User.created_at)
-            .offset(skip)
-            .limit(limit)
-        )
-        result = await session.execute(data_stmt)
+        data_stmt = base_query.order_by(User.created_at).offset(skip).limit(limit)
+        result = await self.session.execute(data_stmt)
         users = list(result.scalars().all())
 
         return users, total_count
 
-    @staticmethod
-    async def create(session: AsyncSession, **kwargs: object) -> User:
-        """Create a new user. Does NOT commit — caller controls transaction."""
-        user = User(**kwargs)
-        session.add(user)
-        await session.flush()
-        return user
+    async def get_with_branch_accesses(self, user_id: UUID) -> User | None:
+        """Load user with eagerly loaded UserBranchAccess entries.
 
-    @staticmethod
-    async def update(session: AsyncSession, user: User, **kwargs: object) -> User:
-        """Update user fields. Does NOT commit."""
-        for key, value in kwargs.items():
-            setattr(user, key, value)
-        await session.flush()
-        return user
-
-    @staticmethod
-    async def soft_delete(session: AsyncSession, user: User) -> User:
-        """Set deleted_at on user. Does NOT commit."""
-        user.deleted_at = datetime.now(UTC)
-        await session.flush()
-        return user
+        Uses selectinload to avoid N+1 queries when accessing
+        user.branch_accesses after the session is closed.
+        """
+        query = (
+            self._base_query()
+            .where(User.id == user_id)
+            .options(selectinload(User.branch_accesses))
+        )
+        result = await self.session.execute(query)
+        return result.scalar_one_or_none()
