@@ -49,21 +49,25 @@ async def refresh_token(
     return await AuthService.refresh(session, data.refresh_token)
 
 
-@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/logout", status_code=status.HTTP_200_OK)
 async def logout(
     data: RefreshRequest,
     session: AsyncSession = Depends(get_db),
-) -> None:
+) -> dict[str, str]:
     """Revoke the given refresh token. Idempotent.
 
     Args:
         data: The refresh token to revoke.
         session: The async database session.
+
+    Returns:
+        Confirmation message.
     """
     await AuthService.logout(session, data.refresh_token)
+    return {"detail": "Logged out successfully"}
 
 
-@router.get("/"me", response_model=UserResponse)
+@router.get("/me", response_model=UserResponse)
 async def get_me(
     current_user: User = Depends(get_current_active_user),
 ) -> User:

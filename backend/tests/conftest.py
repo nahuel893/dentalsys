@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from uuid import uuid4
 
 import pytest
@@ -12,23 +11,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import hash_password
-from app.main import app
+from app.main import app as fastapi_app
 from app.models.base import Base
 from app.models.user import RoleEnum, User
 
 # Ensure all models are imported so Base.metadata knows about them
-import app.models.audit_log  # noqa: F401
-import app.models.refresh_token  # noqa: F401
+from app.models import audit_log as _audit_log_model  # noqa: F401
+from app.models import refresh_token as _refresh_token_model  # noqa: F401
 
 settings = get_settings()
-
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Create event loop for the test session."""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
 
 
 @pytest.fixture(scope="session")
@@ -84,13 +75,13 @@ async def client(db_session):
     async def _override_get_db():
         yield db_session
 
-    app.dependency_overrides[get_db] = _override_get_db
+    fastapi_app.dependency_overrides[get_db] = _override_get_db
 
-    transport = ASGITransport(app=app)
+    transport = ASGITransport(app=fastapi_app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
 
-    app.dependency_overrides.clear()
+    fastapi_app.dependency_overrides.clear()
 
 
 @pytest.fixture

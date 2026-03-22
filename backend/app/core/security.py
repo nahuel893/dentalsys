@@ -8,12 +8,20 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import bcrypt
 import jwt
-from passlib.context import CryptContext
 
 from app.core.config import get_settings
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def _hash_password_sync(password: str) -> str:
+    """Synchronous bcrypt hash."""
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def _verify_password_sync(plain_password: str, hashed_password: str) -> bool:
+    """Synchronous bcrypt verify."""
+    return bcrypt.checkpw(plain_password.encode(), hashed_password.encode())
 
 
 async def hash_password(password: str) -> str:
@@ -25,7 +33,7 @@ async def hash_password(password: str) -> str:
     Returns:
         The bcrypt hashed password string.
     """
-    return await asyncio.to_thread(pwd_context.hash, password)
+    return await asyncio.to_thread(_hash_password_sync, password)
 
 
 async def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -41,7 +49,7 @@ async def verify_password(plain_password: str, hashed_password: str) -> bool:
     Returns:
         True if the password matches, False otherwise.
     """
-    return await asyncio.to_thread(pwd_context.verify, plain_password, hashed_password)
+    return await asyncio.to_thread(_verify_password_sync, plain_password, hashed_password)
 
 
 def create_access_token(

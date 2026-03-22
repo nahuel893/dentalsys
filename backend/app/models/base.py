@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import DateTime, text
 from sqlalchemy.dialects.postgresql import UUID
@@ -35,7 +35,7 @@ class BaseModel(Base):
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
-        onupdate=datetime.utcnow,
+        onupdate=lambda: datetime.now(UTC),
         server_default=text("now()"),
     )
     deleted_at: Mapped[datetime | None] = mapped_column(

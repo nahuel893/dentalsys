@@ -235,7 +235,7 @@ class TestLogout:
             "/api/v1/auth/logout",
             json={"refresh_token": refresh_token},
         )
-        assert logout_resp.status_code == 204
+        assert logout_resp.status_code == 200
 
         # Try to use revoked refresh token
         refresh_resp = await client.post(

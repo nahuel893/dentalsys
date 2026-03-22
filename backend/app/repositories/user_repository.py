@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -80,6 +80,6 @@ class UserRepository:
     @staticmethod
     async def soft_delete(session: AsyncSession, user: User) -> User:
         """Set deleted_at on user. Does NOT commit."""
-        user.deleted_at = datetime.utcnow()
+        user.deleted_at = datetime.now(UTC)
         await session.flush()
         return user
